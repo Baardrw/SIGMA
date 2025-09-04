@@ -5,9 +5,9 @@
 namespace lineMath {
 
 // Helper function to compute D_ortho components
-inline __host__ __device__ void
-compute_D_ortho_components(const line_t &line, Vector3 &Dw,
-                           real_t &norm_Dw, Vector3 &D_ortho) {
+ __host__ __device__ __forceinline__ void
+compute_D_ortho_components(const line_t &line, Vector3 &Dw, real_t &norm_Dw,
+                           Vector3 &D_ortho) {
   Dw = line.D - line.D.dot(MDT_DIR) * MDT_DIR;
   norm_Dw = Dw.norm();
   D_ortho = (1 / norm_Dw) * Dw;
@@ -21,10 +21,8 @@ __host__ __device__ void compute_D_ortho(line_t &line) {
   line.D_ortho = D_ortho;
 }
 
-inline __host__ __device__ Vector3 get_delta_D_ortho(const line_t &line,
-                                                     int param_idx,
-                                                     Vector3 D_ortho,
-                                                     real_t norm_Dw) {
+__host__ __device__ __forceinline__ Vector3 get_delta_D_ortho(
+    const line_t &line, int param_idx, Vector3 D_ortho, real_t norm_Dw) {
   // Get gradient for the parameter
   Vector3 dD =
       line.dD[param_idx]; // Assuming param_idx is 0 for THETA, 1 for PHI
@@ -40,7 +38,7 @@ inline __host__ __device__ Vector3 get_delta_D_ortho(const line_t &line,
 }
 
 // get_dd_D_ortho implementation
-inline __host__ __device__ Vector3 get_dd_D_ortho(const line_t &line,
+__host__ __device__ __forceinline__ Vector3 get_dd_D_ortho(const line_t &line,
                                                   int param1_idx,
                                                   int param2_idx,
                                                   real_t norm_Dw) {
@@ -125,17 +123,12 @@ __host__ __device__ void update_derivatives(line_t &line) {
   line.D_ortho = D_ortho;
 
   // Compute first derivatives of D_ortho
-  line.dD_ortho[THETA] =
-      get_delta_D_ortho(line, THETA, D_ortho, norm_Dw);
-  line.dD_ortho[PHI] =
-      get_delta_D_ortho(line, PHI, D_ortho, norm_Dw);
+  line.dD_ortho[THETA] = get_delta_D_ortho(line, THETA, D_ortho, norm_Dw);
+  line.dD_ortho[PHI] = get_delta_D_ortho(line, PHI, D_ortho, norm_Dw);
 
   // Compute second derivatives of D_ortho
-  line.ddD_ortho[DD_THETA_THETA] =
-      get_dd_D_ortho(line, THETA, THETA, norm_Dw);
-  line.ddD_ortho[DD_PHI_PHI] =
-      get_dd_D_ortho(line, PHI, PHI, norm_Dw);
-  line.ddD_ortho[DD_THETA_PHI] =
-      get_dd_D_ortho(line, THETA, PHI, norm_Dw);
+  line.ddD_ortho[DD_THETA_THETA] = get_dd_D_ortho(line, THETA, THETA, norm_Dw);
+  line.ddD_ortho[DD_PHI_PHI] = get_dd_D_ortho(line, PHI, PHI, norm_Dw);
+  line.ddD_ortho[DD_THETA_PHI] = get_dd_D_ortho(line, THETA, PHI, norm_Dw);
 }
 } // namespace lineMath

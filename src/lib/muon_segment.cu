@@ -75,11 +75,10 @@ initialize_bucket_indexing(struct Data *data, int bucket_index,
 // Work Implementation Functions
 // ============================================================================
 
-template <bool Overflow>
 __device__ __forceinline__ void
 load_measurement_cache(struct Data *data, const int thread_data_index,
                        real_t x0, real_t y0, const int num_mdt_measurements,
-                       measurement_cache_t<Overflow> &measurement_cache) {
+                       measurement_cache_t &measurement_cache) {
   // clang-format off
     // Get sensor position
     Vector3 sensor_pos = SENSOR_POS(data, thread_data_index);
@@ -90,15 +89,11 @@ load_measurement_cache(struct Data *data, const int thread_data_index,
     measurement_cache.sensor_direction  = SENSOR_DIRECTION(data, thread_data_index);
     measurement_cache.sensor_pos        = sensor_pos;
     measurement_cache.plane_normal      = PLANE_NORMAL(data, thread_data_index);
-  // clang-format on
-
-  if constexpr (Overflow) {
-    // clang-format off
+    
     measurement_cache.strip_direction = SENSOR_DIRECTION(data, thread_data_index + num_mdt_measurements);
     measurement_cache.strip_pos       = SENSOR_POS(data, thread_data_index + num_mdt_measurements);
     measurement_cache.plane_normal      = PLANE_NORMAL(data, thread_data_index + num_mdt_measurements);
-    // clang-format on
-  }
+  // clang-format on
 }
 
 __device__ __forceinline__ Vector3
@@ -114,7 +109,6 @@ get_inverse_sigma_squared(const int index, struct Data *data) {
   return INVERSE_VECTOR3(sigma_squared);
 }
 
-template <bool Overflow>
 __device__ __forceinline__ void
 seed_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
                int bucket_start, int rpc_start, int bucket_end,
@@ -181,23 +175,19 @@ seed_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
   // Evaluate each line candidate
   real_t chi2_arr[4];
   for (int j = 0; j < 4; j++) {
-    measurement_cache_t<Overflow> measurement_cache;
-    load_measurement_cache<Overflow>(data, thread_data_index, x0[j], y0[j],
-                                     num_mdt_measurements, measurement_cache);
+    measurement_cache_t measurement_cache;
+    load_measurement_cache(data, thread_data_index, x0[j], y0[j],
+                           num_mdt_measurements, measurement_cache);
 
-    residual_cache_t<Overflow> residual_cache;
+    residual_cache_t residual_cache;
     line_t line;
 
     residual_cache.inverse_sigma_squared =
         get_inverse_sigma_squared(thread_data_index, data);
 
-    // If there is an overflow we need to load the RPC data into one of the mdt
-    // threads and do computations for both on that thread
-    if constexpr (Overflow) {
-      if (bucket_tile.thread_rank() < num_rpc_measurements) {
-        residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
-            rpc_start + bucket_tile.thread_rank(), data);
-      }
+    if (bucket_tile.thread_rank() < num_rpc_measurements) {
+      residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
+          rpc_start + bucket_tile.thread_rank(), data);
     }
 
     lineMath::create_line(x0[j], y0[j], phi, theta[j], line);
@@ -206,11 +196,11 @@ seed_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
     measurement_cache.connection_vector =
         measurement_cache.sensor_pos - line.S0;
 
-    residualMath::compute_residual<Overflow>(
-        line, bucket_tile.thread_rank(), num_mdt_measurements,
-        num_rpc_measurements, measurement_cache, residual_cache);
+    residualMath::compute_residual(line, bucket_tile.thread_rank(),
+                                   num_mdt_measurements, num_rpc_measurements,
+                                   measurement_cache, residual_cache);
 
-    chi2_arr[j] = residualMath::get_chi2<Overflow>(
+    chi2_arr[j] = residualMath::get_chi2(
         bucket_tile, num_mdt_measurements + num_rpc_measurements,
         residual_cache);
   }
@@ -234,7 +224,6 @@ seed_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
   }
 }
 
-template <bool Overflow>
 __device__ __forceinline__ void
 fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
               int bucket_start, int rpc_start, int bucket_end,
@@ -249,28 +238,25 @@ fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
   const int num_measurements = num_mdt_measurements + num_rpc_measurements;
 
   // Construct measurement cache
-  measurement_cache_t<Overflow> measurement_cache;
-  load_measurement_cache<Overflow>(data, thread_data_index, params[X0],
-                                   params[Y0], num_mdt_measurements,
-                                   measurement_cache);
+  measurement_cache_t measurement_cache;
+  load_measurement_cache(data, thread_data_index, params[X0], params[Y0],
+                         num_mdt_measurements, measurement_cache);
 
   // Newton-Raphson iteration
   int iteration = 0;
   bool error_flag = false; // Used to indicate an error to all other threads in
                            // case thread 0 has encountered an error
 
-  residual_cache_t<Overflow> residual_cache;
+  residual_cache_t residual_cache;
   residual_cache.inverse_sigma_squared =
       get_inverse_sigma_squared(thread_data_index, data);
 
-  if constexpr (Overflow) {
-    if (bucket_tile.thread_rank() < num_rpc_measurements) {
-      residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
-          rpc_start + bucket_tile.thread_rank(), data);
-    }
+  if (bucket_tile.thread_rank() < num_rpc_measurements) {
+    residual_cache.rpc_inverse_sigma_squared =
+        get_inverse_sigma_squared(rpc_start + bucket_tile.thread_rank(), data);
   }
 
-  for (iteration = 0; iteration < 1000; iteration++) {
+  for (iteration = 0; iteration < 100; iteration++) {
     line_t line;
 
     // Update line and compute derivatives
@@ -280,20 +266,20 @@ fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
     measurement_cache.connection_vector =
         measurement_cache.sensor_pos - line.S0;
 
-    residualMath::update_residual_cache<Overflow>(
+    residualMath::update_residual_cache(
         line, bucket_tile.thread_rank(), num_mdt_measurements,
         num_rpc_measurements, measurement_cache, residual_cache);
 
     // Get gradient and hessian
-    Vector4 gradient = residualMath::get_gradient<Overflow>(
-        bucket_tile, num_measurements, residual_cache);
+    Vector4 gradient = residualMath::get_gradient(bucket_tile, num_measurements,
+                                                  residual_cache);
 
-    Matrix4 hessian = residualMath::get_hessian<Overflow>(
-        bucket_tile, num_measurements, residual_cache);
+    Matrix4 hessian = residualMath::get_hessian(bucket_tile, num_measurements,
+                                                residual_cache);
 
     Matrix4 inverse_hessian;
     if (!matrixMath::invert_4x4(bucket_tile, hessian, inverse_hessian)) {
-      if (bucket_tile.thread_rank() == 16) {
+      if (bucket_tile.thread_rank() == 0) {
         printf("Singular hessian at iteration %d\n", iteration);
         printf("Bucket index: %d\n", bucket_index);
       }
@@ -308,12 +294,10 @@ fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
     }
 
     real_t delta_params_norm; // To check for early stopping
-    if (bucket_tile.thread_rank() == 0) {
 
-      Vector4 delta_params = -inverse_hessian * gradient;
-      delta_params_norm = delta_params.norm();
-      params += delta_params;
-    }
+    Vector4 delta_params = -inverse_hessian * gradient;
+    delta_params_norm = delta_params.norm();
+    params += delta_params;
 
     // Broadcast delta parameters norm
     bucket_tile.sync();
@@ -321,12 +305,13 @@ fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
 
     // Check for convergence
     if (delta_params_norm < 1e-8) {
-      if (bucket_tile.thread_rank() == 0) {
 #ifdef VERBOSE
+      if (bucket_tile.thread_rank() == 0) {
+
         printf("Converged in %d iterations. delta_param norm: %.15f\n",
                iteration, delta_params_norm);
-#endif
       }
+#endif
 
       break; // Convergence condition
     }
@@ -353,92 +338,45 @@ fit_line_impl(struct Data *data, const int thread_data_index, int bucket_index,
 }
 
 // ============================================================================
-// Work Dispatcher
-// ============================================================================
-
-template <bool Overflow>
-__device__ __forceinline__ void
-execute_work(WorkType work_type, Data *data, const int thread_data_index,
-             int bucket_index, int bucket_start, int rpc_start, int bucket_end,
-             cg::thread_block_tile<TILE_SIZE> &bucket_tile) {
-
-  switch (work_type) {
-  case WorkType::SEED_LINE:
-    seed_line_impl<Overflow>(data, thread_data_index, bucket_index,
-                             bucket_start, rpc_start, bucket_end, bucket_tile);
-    break;
-  case WorkType::FIT_LINE:
-    fit_line_impl<Overflow>(data, thread_data_index, bucket_index, bucket_start,
-                            rpc_start, bucket_end, bucket_tile);
-    break;
-  default:
-    printf("Unknown work type\n");
-    break;
-  }
-}
-
-// ============================================================================
-// Main Work Partitioning Function
-// ============================================================================
-
-__device__ __forceinline__ void partition_and_execute_work(struct Data *data,
-                                                           int num_buckets,
-                                                           WorkType work_type) {
-  const unsigned int global_thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-  const int primary_bucket = global_thread_id / TILE_SIZE;
-  const int secondary_bucket =
-      (threadIdx.x < TILE_SIZE) ? primary_bucket + 1 : primary_bucket - 1;
-
-  // Early exit if primary bucket is out of bounds
-  if (primary_bucket >= num_buckets) {
-    return;
-  }
-
-  // Initialize bucket data for both buckets
-  int bucket_starts[2], rpc_starts[2], bucket_ends[2], thread_data_indices[2];
-  int bucket_indices[2] = {primary_bucket, secondary_bucket};
-
-  for (int i = 0; i < 2; i++) {
-    if (bucket_indices[i] < num_buckets) {
-      initialize_bucket_indexing(data, bucket_indices[i], bucket_starts[i],
-                                 rpc_starts[i], bucket_ends[i],
-                                 thread_data_indices[i]);
-    } else {
-      bucket_starts[i] = bucket_ends[i] = -1; // Mark as invalid
-    }
-  }
-
-  const bool has_overflow = (bucket_starts[0] != -1 &&
-                             (bucket_ends[0] - bucket_starts[0]) > TILE_SIZE) ||
-                            (bucket_starts[1] != -1 &&
-                             (bucket_ends[1] - bucket_starts[1]) > TILE_SIZE);
-
-  cg::thread_block_tile<TILE_SIZE> bucket_tile =
-      cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
-
-  if (bucket_indices[0] >= num_buckets) {
-    return; // Invalid bucket, exit early
-  }
-
-  if (has_overflow) {
-    execute_work<true>(work_type, data, thread_data_indices[0],
-                       bucket_indices[0], bucket_starts[0], rpc_starts[0],
-                       bucket_ends[0], bucket_tile);
-  } else {
-    execute_work<false>(work_type, data, thread_data_indices[0],
-                        bucket_indices[0], bucket_starts[0], rpc_starts[0],
-                        bucket_ends[0], bucket_tile);
-  }
-}
-
-// ============================================================================
 // Kernel Entry Points
 // ============================================================================
 
 __global__ void seed_lines(struct Data *data, int num_buckets) {
-  partition_and_execute_work(data, num_buckets, WorkType::SEED_LINE);
+  const unsigned int global_thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bucket = global_thread_id / TILE_SIZE;
+  int bucket_start, rpc_start, bucket_end, thread_data_index;
+
+  // Early exit if primary bucket is out of bounds
+  if (bucket >= num_buckets) {
+    return;
+  }
+
+  initialize_bucket_indexing(data, bucket, bucket_start, rpc_start, bucket_end,
+                             thread_data_index);
+
+  cg::thread_block_tile<TILE_SIZE> bucket_tile =
+      cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
+
+  seed_line_impl(data, thread_data_index, bucket, bucket_start, rpc_start,
+                 bucket_end, bucket_tile);
 }
 
 __global__ void fit_lines(struct Data *data, int num_buckets) {
-  partition_and_execute_work(data, num_buckets, WorkType::FIT_LINE);
+  const unsigned int global_thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bucket = global_thread_id / TILE_SIZE;
+  int bucket_start, rpc_start, bucket_end, thread_data_index;
+
+  // Early exit if primary bucket is out of bounds
+  if (bucket >= num_buckets) {
+    return;
+  }
+
+  initialize_bucket_indexing(data, bucket, bucket_start, rpc_start, bucket_end,
+                             thread_data_index);
+
+  cg::thread_block_tile<TILE_SIZE> bucket_tile =
+      cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
+
+  fit_line_impl(data, thread_data_index, bucket, bucket_start, rpc_start,
+                bucket_end, bucket_tile);
 }
