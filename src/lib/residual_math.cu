@@ -74,7 +74,7 @@ compute_rpc_residuals(line_t &line,
   if constexpr (Overflow) {
     // If there is an overflow one thread calculates both rpc and mdt, so it has
     // to use another seperate cache
-    rpc_residual = residual_cache.rpc_residual;
+    rpc_residual = *residual_cache.rpc_residual;
   }
 
   // Local vars
@@ -132,7 +132,7 @@ compute_residual(line_t &line, const int tid, const int num_mdt_measurements,
     residual_cache.residual[i] = 0.0f;
 
     if constexpr (Overflow) {
-      residual_cache.rpc_residual[i] = 0.0f;
+      residual_cache.rpc_residual[0][i] = 0.0f;
     }
   }
 
@@ -197,7 +197,7 @@ __device__ void compute_strip_residuals_and_derivatives(
   Vector3 *delta_residual = residual_cache.delta_residual;
   Vector3 *dd_residual = residual_cache.dd_residual;
   if constexpr (Overflow) {
-    residual = &residual_cache.rpc_residual;
+    residual = residual_cache.rpc_residual;
     delta_residual = residual_cache.rpc_delta_residual;
     dd_residual = residual_cache.rpc_dd_residual;
   }
@@ -325,8 +325,8 @@ __device__ real_t get_chi2(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
                             residual_cache.inverse_sigma_squared);
   if constexpr (Overflow) {
     chi_val +=
-        contract(residual_cache.rpc_residual, residual_cache.rpc_residual,
-                 residual_cache.rpc_inverse_sigma_squared);
+        contract(*residual_cache.rpc_residual, *residual_cache.rpc_residual,
+                 *residual_cache.rpc_inverse_sigma_squared);
   }
 
   for (int i = bucket_tile.num_threads() / 2; i >= 1; i /= 2) {
@@ -351,9 +351,9 @@ __device__ Vector4 get_gradient(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
                      residual_cache.inverse_sigma_squared);
 
     if constexpr (Overflow) {
-      gradient[i] += 2 * contract(residual_cache.rpc_residual,
+      gradient[i] += 2 * contract(*residual_cache.rpc_residual,
                                   residual_cache.rpc_delta_residual[i],
-                                  residual_cache.rpc_inverse_sigma_squared);
+                                  *residual_cache.rpc_inverse_sigma_squared);
     }
   }
 
@@ -406,11 +406,11 @@ __device__ Matrix4 get_hessian(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
           hessian(row, col) +=
               2 * (contract(residual_cache.rpc_delta_residual[row],
                             residual_cache.rpc_delta_residual[col],
-                            residual_cache.rpc_inverse_sigma_squared) +
+                            *residual_cache.rpc_inverse_sigma_squared) +
                    contract(get_delta_delta_residual(
                                 row, col, residual_cache.rpc_dd_residual),
-                            residual_cache.rpc_residual,
-                            residual_cache.rpc_inverse_sigma_squared));
+                            *residual_cache.rpc_residual,
+                            *residual_cache.rpc_inverse_sigma_squared));
         }
       }
     }
@@ -481,7 +481,7 @@ should_compute_rpc<true>(const int tid, const int num_mdt_measurements,
 
 template __device__ bool
 should_compute_rpc<false>(const int tid, const int num_mdt_measurements,
-                         const int num_rpc_measurements);
+                          const int num_rpc_measurements);
 
 // get_chi2 instantiations
 template __device__ real_t

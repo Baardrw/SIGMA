@@ -3,6 +3,7 @@
 #include <chrono>
 #include <clocale>
 #include <cmath>
+#include <cstddef>
 #include <cuda_runtime.h>
 #include <iomanip>
 #include <iostream>
@@ -298,17 +299,21 @@ bool benchmark_seed_line_with_round_robin_data() {
   const dim3 block_size(block_x, 1, 1);
   const dim3 grid_size(num_blocks, 1, 1);
 
+  const size_t shared_mem_size = 9 * block_size.x * sizeof(Vector3);
+
   // Warm up run (optional - helps with consistent timing)
-  seed_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
+  seed_lines<<<grid_size, block_size, shared_mem_size>>>(device_data_ptr,
+                                                         desired_buckets);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaGetLastError());
 
-  // Set up shared memory 
+  // Set up shared memory
   // size_t shared_mem_size = block_x * sizeof(real_t
-  fit_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
+  fit_lines<<<num_blocks, block_size, shared_mem_size>>>(device_data_ptr,
+                                                         desired_buckets);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaGetLastError());
-  // return true;
+  return true;
   // Timed runs
   const int num_runs = 10; // Run multiple times for better statistics
   std::vector<float> kernel_times;
@@ -317,8 +322,10 @@ bool benchmark_seed_line_with_round_robin_data() {
 
   for (int run = 0; run < num_runs; run++) {
     CUDA_CHECK(cudaEventRecord(kernel_start, 0));
-    seed_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
-    fit_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
+    seed_lines<<<num_blocks, block_size, shared_mem_size>>>(device_data_ptr,
+                                                            desired_buckets);
+    fit_lines<<<num_blocks, block_size, shared_mem_size>>>(device_data_ptr,
+                                                           desired_buckets);
     CUDA_CHECK(cudaEventRecord(kernel_end, 0));
     CUDA_CHECK(cudaEventSynchronize(kernel_end));
 

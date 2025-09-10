@@ -188,6 +188,19 @@ __device__ void seed_line_impl(struct Data *data, const int thread_data_index,
 
     residual_cache_t<Overflow> residual_cache;
 
+    if constexpr (Overflow) {
+      // Set up pointers to shared memory for RPC residuals
+      extern __shared__ Vector3 rpc_residual_shared[];
+
+      residual_cache.rpc_residual = &rpc_residual_shared[threadIdx.x];
+      residual_cache.rpc_delta_residual =
+          &rpc_residual_shared[threadIdx.x + blockDim.x];
+      residual_cache.rpc_dd_residual =
+          &rpc_residual_shared[threadIdx.x + 5 * blockDim.x];
+      residual_cache.rpc_inverse_sigma_squared =
+          &rpc_residual_shared[threadIdx.x + 8 * blockDim.x];
+    }
+
     residual_cache.inverse_sigma_squared =
         get_inverse_sigma_squared(thread_data_index, data);
 
@@ -195,7 +208,7 @@ __device__ void seed_line_impl(struct Data *data, const int thread_data_index,
     // threads and do computations for both on that thread
     if constexpr (Overflow) {
       if (bucket_tile.thread_rank() < num_rpc_measurements) {
-        residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
+        *residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
             rpc_start + bucket_tile.thread_rank(), data);
       }
     }
@@ -254,12 +267,26 @@ __device__ void fit_line_impl(struct Data *data, const int thread_data_index,
   int iteration = 0;
 
   residual_cache_t<Overflow> residual_cache;
+
+  if constexpr (Overflow) {
+    // Set up pointers to shared memory for RPC residuals
+    extern __shared__ Vector3 rpc_residual_shared[];
+
+    residual_cache.rpc_residual = &rpc_residual_shared[threadIdx.x];
+    residual_cache.rpc_delta_residual =
+        &rpc_residual_shared[threadIdx.x + blockDim.x];
+    residual_cache.rpc_dd_residual =
+        &rpc_residual_shared[threadIdx.x + 5 * blockDim.x];
+    residual_cache.rpc_inverse_sigma_squared =
+        &rpc_residual_shared[threadIdx.x + 8 * blockDim.x];
+  }
+
   residual_cache.inverse_sigma_squared =
       get_inverse_sigma_squared(thread_data_index, data);
 
   if constexpr (Overflow) {
     if (bucket_tile.thread_rank() < num_rpc_measurements) {
-      residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
+      *residual_cache.rpc_inverse_sigma_squared = get_inverse_sigma_squared(
           rpc_start + bucket_tile.thread_rank(), data);
     }
   }
@@ -272,13 +299,17 @@ __device__ void fit_line_impl(struct Data *data, const int thread_data_index,
     line.update_derivatives(params[THETA], params[PHI]);
 
     // Zero out the residual cache
+
+    residual_cache.residual = Vector3(0.0f, 0.0f, 0.0f);
+    if constexpr (Overflow) {
+      *residual_cache.rpc_residual = Vector3(0.0f, 0.0f, 0.0f);
+    }
+
 #pragma unroll
     for (int i = 0; i < 3; i++) {
-      residual_cache.residual[i] = 0.0f;
       residual_cache.dd_residual[i] = Vector3(0.0f, 0.0f, 0.0f);
 
       if constexpr (Overflow) {
-        residual_cache.rpc_residual[i] = 0.0f;
         residual_cache.rpc_dd_residual[i] = Vector3(0.0f, 0.0f, 0.0f);
       }
     }
@@ -329,8 +360,7 @@ __device__ void fit_line_impl(struct Data *data, const int thread_data_index,
     //     }
     //     printf("\n");
     //   }
-    // } 
-
+    // }
 
     // In place inversion of hessian
     if (!matrixMath::invert_4x4(bucket_tile, hessian)) {

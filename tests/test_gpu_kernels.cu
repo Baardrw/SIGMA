@@ -44,15 +44,18 @@ run_gpu_fitting(Data *device_data_ptr, Data &d_data, Data &h_data,
   std::cout << "D Data pointer: " << &d_data << " H data pointer: " << &h_data
             << std::endl;
 
+  const size_t shared_mem_size = 9 * block_size * sizeof(Vector3);
+  
+
   // Run seed fitting
-  seed_lines<<<num_blocks, block_size>>>(device_data_ptr, num_buckets);
+  seed_lines<<<num_blocks, block_size, shared_mem_size>>>(device_data_ptr, num_buckets);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaGetLastError());
   copy_results_to_host(h_data, d_data, num_buckets);
   std::vector<real_t> chi2_seed = calculate_chi2(h_data, num_buckets);
 
   // Run iterative fitting
-  fit_lines<<<num_blocks, block_size>>>(device_data_ptr, num_buckets);
+  fit_lines<<<num_blocks, block_size, shared_mem_size>>>(device_data_ptr, num_buckets);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaGetLastError());
   copy_results_to_host(h_data, d_data, num_buckets);

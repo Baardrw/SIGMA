@@ -175,10 +175,10 @@ template <> struct residual_cache_t<true> {
   Vector3 inverse_sigma_squared;
 
   // Residuals for the overflowed data
-  Vector3 rpc_residual; // Residual for the measurement
-  Vector3 rpc_delta_residual[4];
-  Vector3 rpc_dd_residual[3]; // THETA_THETA, PHI_PHI, THETA_PHI
-  Vector3 rpc_inverse_sigma_squared;
+  Vector3* rpc_residual; // Residual for the measurement
+  Vector3* rpc_delta_residual;
+  Vector3* rpc_dd_residual; // THETA_THETA, PHI_PHI, THETA_PHI
+  Vector3* rpc_inverse_sigma_squared;
 };
 
 // In the general case (Overflow == false) there will be no overlap between rpc
