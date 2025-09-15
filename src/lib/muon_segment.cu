@@ -288,11 +288,20 @@ __device__ void fit_line_impl(struct Data *data, const int thread_data_index,
     Vector4 gradient = residualMath::get_gradient<Overflow>(
         bucket_tile, num_measurements, residual_cache);
 
+    // Broadcast gradient
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      bucket_tile.sync();
+      gradient[i] = bucket_tile.shfl(gradient[i], 0);
+    }
+
     Matrix4 hessian = residualMath::get_hessian<Overflow>(
         bucket_tile, num_measurements, residual_cache);
 
     // In place inversion of hessian
-    if (!matrixMath::invert_4x4(bucket_tile, hessian)) {
+    real_t
+        inv_component; // Corresponds to one of the 16 elements of the inverse
+    if (!matrixMath::invert_4x4(bucket_tile, hessian, inv_component)) {
       if (bucket_tile.thread_rank() == 16) {
         printf("Singular hessian at iteration %d\n", iteration);
         printf("Bucket index: %d\n", bucket_index);
@@ -300,8 +309,29 @@ __device__ void fit_line_impl(struct Data *data, const int thread_data_index,
       iteration = NEWTON_RAPHSON_MAX_ITER; // Force exit
     }
 
+    // Parallel matrix multiplication
+    Vector4 delta_params;
+    int row = bucket_tile.thread_rank() / 4;
+    int col = bucket_tile.thread_rank() % 4;
+    real_t element = -inv_component * gradient[col];
+
+    for (int i = 3; i > 0; i--) {
+      bucket_tile.sync();
+      real_t val = bucket_tile.shfl_down(element, i);
+      if (col == 0)
+        element += val;
+    }
+    delta_params[row] = element;
+
+// Gather delta_params
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      bucket_tile.sync();
+      delta_params[i] = bucket_tile.shfl(delta_params[i], i * 4);
+    }
+
     if (bucket_tile.thread_rank() == 0) {
-      Vector4 delta_params = -hessian * gradient;
+      // Vector4 delta_params = -hessian * gradient;
       float delta_params_norm = delta_params.norm();
       params += delta_params;
 

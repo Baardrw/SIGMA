@@ -33,7 +33,7 @@ __device__ bool invert_2x2(const Matrix2 &input, Matrix2 &output) {
 
 __device__ bool
 adjugate_inversion(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
-                   Matrix4 &input_matrix) {
+                   Matrix4 &input_matrix, real_t &inv_component) {
   // Initialize variables for ALL threads (prevents garbage in shuffles)
   real_t cofactor = 0.0f;
   real_t inv_element = 0.0f;
@@ -84,12 +84,13 @@ adjugate_inversion(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
 
   real_t adjugate = bucket_tile.shfl(cofactor, col * 4 + row);
   inv_element = adjugate / det;
+  inv_component = inv_element;
 
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    real_t shfl = bucket_tile.shfl(inv_element, i); // ALL participate
-    input_matrix(i / 4, i % 4) = shfl;
-  }
+// #pragma unroll
+//   for (int i = 0; i < 16; ++i) {
+//     real_t shfl = bucket_tile.shfl(inv_element, i); // ALL participate
+//     input_matrix(i / 4, i % 4) = shfl;
+//   }
 
   // Broadcast success flag
   bucket_tile.sync();
@@ -98,14 +99,14 @@ adjugate_inversion(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
 }
 
 __device__ bool invert_4x4(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
-                           Matrix4 &input) {
+                           Matrix4 &input, real_t &inv_component) {
 
   input(0, 0) += 1e-6f; // Regularization
   input(1, 1) += 1e-6f;
   input(2, 2) += 1e-6f;
   input(3, 3) += 1e-6f;
 
-  bool status = adjugate_inversion(bucket_tile, input);
+  bool status = adjugate_inversion(bucket_tile, input, inv_component);
 
   return status;
 }
@@ -127,10 +128,15 @@ __global__ void test_invert_4x4(Matrix4 *input_matrices,
   // Each thread block processes one matrix
   Matrix4 input = input_matrices[matrix_idx];
 
-  // Call your invert function
-  bool success = invert_4x4(bucket_tile, input);
+  // Call your invert 
+  real_t inv_component = 0.0f;
+  bool success = invert_4x4(bucket_tile, input, inv_component);
 
-  Matrix4 output = input; // The inverted matrix is now in 'input'
+  Matrix4 output;
+  for (int i = 0; i < 16; ++i) {
+    real_t shfl = bucket_tile.shfl(inv_component, i); // ALL participate
+    output(i / 4, i % 4) = shfl;
+  }
 
   // Store results (only one thread per block needs to write)
   if (bucket_tile.thread_rank() == 0) {
