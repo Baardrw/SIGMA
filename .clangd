@@ -1,7 +1,7 @@
 CompileFlags:
   Add:
     - --cuda-path=/usr/local/cuda  # or wherever CUDA is on your local machine
-    - -I/home/bard/Documents/work/cern/SIGMA/include
+    - -I/shared/src/SIGMA/include
     - -I/usr/include/eigen3          # Add this line
     - -xcuda
     - -std=c++17

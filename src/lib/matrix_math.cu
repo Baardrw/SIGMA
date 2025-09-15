@@ -46,14 +46,17 @@ adjugate_inversion(cg::thread_block_tile<TILE_SIZE> &bucket_tile,
   const int *cols = col_mapping[row][col];
 
   // ==== Matrix of minors ====
-  Matrix3 minor_matrix;
-#pragma unroll
-  for (int col = 0; col < 3; ++col) {
-    for (int row = 0; row < 3; ++row) {
-      minor_matrix(row, col) = input_matrix(rows[row], cols[col]);
-    }
-  }
-  real_t minor = minor_matrix.determinant();
+  // Calculate 3x3 determinant directly using the standard formula
+  real_t minor =
+      input_matrix(rows[0], cols[0]) *
+          (input_matrix(rows[1], cols[1]) * input_matrix(rows[2], cols[2]) -
+           input_matrix(rows[1], cols[2]) * input_matrix(rows[2], cols[1])) -
+      input_matrix(rows[0], cols[1]) *
+          (input_matrix(rows[1], cols[0]) * input_matrix(rows[2], cols[2]) -
+           input_matrix(rows[1], cols[2]) * input_matrix(rows[2], cols[0])) +
+      input_matrix(rows[0], cols[2]) *
+          (input_matrix(rows[1], cols[0]) * input_matrix(rows[2], cols[1]) -
+           input_matrix(rows[1], cols[1]) * input_matrix(rows[2], cols[0]));
 
   // ==== Cofactor matrix ====
   cofactor = ((row + col) % 2 == 0) ? minor : -minor;
