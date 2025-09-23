@@ -121,8 +121,8 @@ __global__ void test_invert_4x4(Matrix4 *input_matrices,
     return;
   }
 
-  cg::thread_block_tile<16> bucket_tile =
-      cg::tiled_partition<16>(cg::this_thread_block());
+  cg::thread_block_tile<TILE_SIZE> bucket_tile =
+      cg::tiled_partition<TILE_SIZE>(cg::this_thread_block());
 
   // Each thread block processes one matrix
   Matrix4 input = input_matrices[matrix_idx];

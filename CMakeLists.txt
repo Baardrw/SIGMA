@@ -19,15 +19,14 @@ set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 
 # Find required packages
 find_package(CUDA REQUIRED)
-find_package(Threads REQUIRED)
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
 # Set compiler flags
 # Set compiler flags
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -Wall -Wextra")
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --use_fast_math  --expt-relaxed-constexpr -diag-suppress=20015 --maxrregcount=96 -diag-suppress=20012")
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --use_fast_math  --expt-relaxed-constexpr -diag-suppress=20015 --maxrregcount=128 -diag-suppress=20012")
 
-set(CMAKE_CUDA_ARCHITECTURES 86)
+set(CMAKE_CUDA_ARCHITECTURES 90)
 
 # Include directories
 include_directories(
