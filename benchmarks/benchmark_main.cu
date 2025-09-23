@@ -245,7 +245,7 @@ BenchmarkResult run_benchmark_for_bucket_count(
     // Set up kernel parameters
     const int warpSize = 32;
     const int cg_group_size = 16;
-    const int warps_per_block = 8;
+    const int warps_per_block = 6;
     const int block_x = warpSize * warps_per_block;
     const int num_blocks = desired_buckets / (warps_per_block * (warpSize / cg_group_size)) +
                           (desired_buckets % (warps_per_block * (warpSize / cg_group_size)) == 0 ? 0 : 1);
