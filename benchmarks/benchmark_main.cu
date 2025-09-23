@@ -11,6 +11,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#include <fstream>
 
 #include "config.h"
 #include "data_structures.h"
@@ -19,8 +20,6 @@
 // Test utils - include the CSV loading functions from the test file
 #include "../tests/common/test_common_includes.h"
 #include "../tests/common/test_data_utils.h"
-
-#define NUM_BUCKETS 10000 // Number of desired bins will be determined by this
 
 // Forward declaration of the kernel we want to test
 __global__ void seed_lines(struct Data *data, int num_buckets);
@@ -37,6 +36,20 @@ __global__ void fit_lines(struct Data *data, int num_buckets);
     }                                                                          \
   } while (0)
 
+struct BenchmarkResult {
+    int num_buckets;
+    int total_measurements;
+    double avg_kernel_time_ms;
+    double std_dev_ms;
+    double h2d_time_ms;
+    double d2h_time_ms;
+    double total_data_transfer_ms;
+    double measurements_per_second;
+    double buckets_per_second;
+    double memory_bandwidth_gb_s;
+    int num_runs;
+};
+
 // Function to create round-robin duplications of loaded data
 void create_round_robin_data(
     Data &h_data, const std::vector<long> &original_bucket_ids,
@@ -50,10 +63,6 @@ void create_round_robin_data(
     std::cerr << "Error: No original buckets to duplicate" << std::endl;
     return;
   }
-
-  std::cout << "Creating " << desired_buckets << " buckets from "
-            << original_buckets
-            << " original buckets using round-robin duplication" << std::endl;
 
   // Calculate total measurements needed for round-robin duplication
   int total_measurements = 0;
@@ -75,8 +84,6 @@ void create_round_robin_data(
 
     total_measurements += mdt_count + rpc_count;
   }
-
-  std::cout << "Total measurements needed: " << total_measurements << std::endl;
 
   // Allocate host memory
   h_data.sensor_pos_x = new real_t[total_measurements];
@@ -139,8 +146,7 @@ void create_round_robin_data(
       h_data.sensor_pos_y[measurement_idx] = hit.surface_pos_y;
       h_data.sensor_pos_z[measurement_idx] = hit.surface_pos_z;
 
-      // Calculate drift radius as distance between tube position and hit
-      // position
+      // Calculate drift radius as distance between tube position and hit position
       real_t dy = hit.surface_pos_y - hit.poca_y;
       real_t dz = hit.surface_pos_z - hit.poca_z;
       h_data.drift_radius[measurement_idx] = std::sqrt(dy * dy + dz * dz);
@@ -178,286 +184,308 @@ void create_round_robin_data(
     }
 
     running_total += mdt_hits.size() + rpc_hits.size();
-
-    if (bucket_idx < 10 || bucket_idx % (desired_buckets / 10) == 0) {
-      std::cout << "Bucket " << bucket_idx << " (from original bucket "
-                << (original_bucket_id & 0xFFFFFFFF) << ", volume "
-                << (original_bucket_id >> 32) << "): " << mdt_hits.size()
-                << " MDT + " << rpc_hits.size() << " RPC hits" << std::endl;
-    }
   }
-
-  std::cout << "Loaded " << measurement_idx << " total measurements into "
-            << desired_buckets << " buckets" << std::endl;
 }
 
-bool benchmark_seed_line_with_round_robin_data() {
-  std::cout << "Running benchmark_seed_line_with_round_robin_data..."
-            << std::endl;
+BenchmarkResult run_benchmark_for_bucket_count(
+    int desired_buckets,
+    const std::vector<long> &original_bucket_ids,
+    const std::map<long, std::vector<MDTHit>> &mdt_bucket,
+    const std::map<long, std::vector<RPCHit>> &rpc_bucket,
+    const std::vector<BucketGroundTruth> &bucket_ground_truths,
+    int num_runs = 10) {
+    
+    BenchmarkResult result;
+    result.num_buckets = desired_buckets;
+    result.num_runs = num_runs;
+    
+    std::cout << "Running benchmark for " << desired_buckets << " buckets..." << std::endl;
 
-  // File paths - update these to your actual file paths
-  std::string mdt_filename = "mdt_hits.csv";
-  std::string rpc_filename = "rpc_hits.csv";
+    Data h_data;
+    
+    // Create duplicated data structures
+    std::vector<long> duplicated_bucket_ids;
+    std::map<long, std::vector<MDTHit>> duplicated_mdt_bucket;
+    std::map<long, std::vector<RPCHit>> duplicated_rpc_bucket;
+    std::vector<BucketGroundTruth> duplicated_ground_truths;
 
-  // Load ALL available data first (events 0-100)
-  int start_event = 0;
-  int end_event = 100;
-  int desired_buckets = NUM_BUCKETS; // Total number of buckets we want
+    int original_buckets = original_bucket_ids.size();
+    
+    // Round-robin duplicate the loaded data
+    for (int i = 0; i < desired_buckets; i++) {
+        int original_idx = i % original_buckets;
+        long original_bucket_id = original_bucket_ids[original_idx];
 
-  Data h_data;
+        // Create unique bucket ID
+        long new_bucket_id = original_bucket_id + ((long)(i / original_buckets) << 40);
+        duplicated_bucket_ids.push_back(new_bucket_id);
 
-  // Timing variables
-  auto start_total = std::chrono::high_resolution_clock::now();
-  auto start_load = std::chrono::high_resolution_clock::now();
+        // Copy original data with new bucket ID
+        duplicated_mdt_bucket[new_bucket_id] = mdt_bucket.at(original_bucket_id);
+        duplicated_rpc_bucket[new_bucket_id] = rpc_bucket.at(original_bucket_id);
+    }
 
-  // Use the comprehensive data loading from the test file
-  auto [bucket_ids, mdt_bucket, rpc_bucket, bucket_ground_truths] =
-      load_and_organize_data(mdt_filename, rpc_filename, start_event,
-                             end_event);
+    // Setup data structures
+    setup_h_data_buckets(h_data, duplicated_bucket_ids, duplicated_mdt_bucket, duplicated_rpc_bucket);
+    populate_h_data(h_data, duplicated_mdt_bucket, duplicated_rpc_bucket, duplicated_bucket_ids, duplicated_ground_truths);
 
-  auto end_load = std::chrono::high_resolution_clock::now();
+    // Calculate total measurements
+    int total_measurements = h_data.buckets[(desired_buckets - 1) * 3 + 2];
+    result.total_measurements = total_measurements;
 
-  int original_buckets = bucket_ids.size();
-  if (original_buckets == 0) {
-    std::cerr << "Error: No buckets found in CSV data" << std::endl;
-    return false;
-  }
+    // Time Host to Device copy
+    auto start_h2d = std::chrono::high_resolution_clock::now();
+    Data d_data;
+    Data *device_data_ptr = copy_to_device(h_data, d_data, total_measurements, desired_buckets);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto end_h2d = std::chrono::high_resolution_clock::now();
+    
+    result.h2d_time_ms = std::chrono::duration<double, std::milli>(end_h2d - start_h2d).count();
 
-  std::cout << "Loaded " << original_buckets << " original buckets from events "
-            << start_event << " to " << end_event << std::endl;
+    // Set up kernel parameters
+    const int warpSize = 32;
+    const int cg_group_size = 16;
+    const int warps_per_block = 8;
+    const int block_x = warpSize * warps_per_block;
+    const int num_blocks = desired_buckets / (warps_per_block * (warpSize / cg_group_size)) +
+                          (desired_buckets % (warps_per_block * (warpSize / cg_group_size)) == 0 ? 0 : 1);
 
-  // Create round-robin duplicated data
-  auto start_setup = std::chrono::high_resolution_clock::now();
-  // Create duplicated data structures
-  std::vector<long> duplicated_bucket_ids;
-  std::map<long, std::vector<MDTHit>> duplicated_mdt_bucket;
-  std::map<long, std::vector<RPCHit>> duplicated_rpc_bucket;
-  std::vector<BucketGroundTruth> duplicated_ground_truths;
+    const dim3 block_size(block_x, 1, 1);
+    const dim3 grid_size(num_blocks, 1, 1);
 
-  // Round-robin duplicate the loaded data
-  for (int i = 0; i < desired_buckets; i++) {
-    int original_idx = i % original_buckets;
-    long original_bucket_id = bucket_ids[original_idx];
+    // Create CUDA events for precise kernel timing
+    cudaEvent_t kernel_start, kernel_end;
+    CUDA_CHECK(cudaEventCreate(&kernel_start));
+    CUDA_CHECK(cudaEventCreate(&kernel_end));
 
-    // Create unique bucket ID
-    long new_bucket_id =
-        original_bucket_id + ((long)(i / original_buckets) << 40);
-    duplicated_bucket_ids.push_back(new_bucket_id);
+    // Warm up run
+    seed_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
+    fit_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaGetLastError());
 
-    // Copy original data with new bucket ID
-    duplicated_mdt_bucket[new_bucket_id] = mdt_bucket[original_bucket_id];
-    duplicated_rpc_bucket[new_bucket_id] = rpc_bucket[original_bucket_id];
-  }
+    // Timed runs
+    std::vector<float> kernel_times;
+    
+    for (int run = 0; run < num_runs; run++) {
+        CUDA_CHECK(cudaEventRecord(kernel_start, 0));
+        seed_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
+        fit_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
+        CUDA_CHECK(cudaEventRecord(kernel_end, 0));
+        CUDA_CHECK(cudaEventSynchronize(kernel_end));
 
-  // Now use the WORKING functions from your test code
-  setup_h_data_buckets(h_data, duplicated_bucket_ids, duplicated_mdt_bucket,
-                       duplicated_rpc_bucket);
-  populate_h_data(h_data, duplicated_mdt_bucket, duplicated_rpc_bucket,
-                  duplicated_bucket_ids, duplicated_ground_truths);
+        float kernel_time_ms;
+        CUDA_CHECK(cudaEventElapsedTime(&kernel_time_ms, kernel_start, kernel_end));
+        std::cout << "  Run " << (run + 1) << ": " << kernel_time_ms << " ms" << std::endl;
+        kernel_times.push_back(kernel_time_ms);
+    }
 
-  auto end_setup = std::chrono::high_resolution_clock::now();
+    // Time Device to Host copy
+    auto start_d2h = std::chrono::high_resolution_clock::now();
+    copy_results_to_host(h_data, d_data, desired_buckets);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto end_d2h = std::chrono::high_resolution_clock::now();
+    
+    result.d2h_time_ms = std::chrono::duration<double, std::milli>(end_d2h - start_d2h).count();
+    result.total_data_transfer_ms = result.h2d_time_ms + result.d2h_time_ms;
 
-  // Calculate total measurements
-  int total_measurements =
-      h_data.buckets[(desired_buckets - 1) * 3 + 2]; // End of last bucket
-  std::cout << "Total measurements to process: " << total_measurements
-            << std::endl;
-  std::cout << "Number of buckets: " << desired_buckets << std::endl;
-  std::cout << "Average measurements per bucket: "
-            << (float)total_measurements / desired_buckets << std::endl;
-  std::cout << "Duplication factor: "
-            << (float)desired_buckets / original_buckets << std::endl;
+    // Calculate kernel timing statistics
+    result.avg_kernel_time_ms = std::accumulate(kernel_times.begin(), kernel_times.end(), 0.0f) / kernel_times.size();
+    std::cout << "  Average kernel time over " << num_runs << " runs: " 
+              << result.avg_kernel_time_ms << " ms" << std::endl;
+    
+    float variance = 0.0f;
+    for (float time : kernel_times) {
+        variance += (time - result.avg_kernel_time_ms) * (time - result.avg_kernel_time_ms);
+    }
+    result.std_dev_ms = std::sqrt(variance / kernel_times.size());
 
-  // Copy to device with timing
-  auto start_h2d = std::chrono::high_resolution_clock::now();
-  Data d_data;
-  Data *device_data_ptr =
-      copy_to_device(h_data, d_data, total_measurements, desired_buckets);
-  CUDA_CHECK(cudaDeviceSynchronize()); // Ensure copy is complete
-  auto end_h2d = std::chrono::high_resolution_clock::now();
+    // Performance metrics
+    result.measurements_per_second = (total_measurements * num_runs) / (result.avg_kernel_time_ms * num_runs / 1000.0);
+    result.buckets_per_second = (desired_buckets * num_runs) / (result.avg_kernel_time_ms * num_runs / 1000.0);
 
-  // Create CUDA events for precise kernel timing
-  cudaEvent_t kernel_start, kernel_end;
-  CUDA_CHECK(cudaEventCreate(&kernel_start));
-  CUDA_CHECK(cudaEventCreate(&kernel_end));
+    // Memory bandwidth estimation
+    size_t estimated_bytes_transferred = 
+        total_measurements * (sizeof(float) * 6 + sizeof(int)) + // Input data per measurement
+        desired_buckets * sizeof(float) * 4; // Output data per bucket
+    result.memory_bandwidth_gb_s = (estimated_bytes_transferred * num_runs) / 
+                                  (result.avg_kernel_time_ms * num_runs / 1000.0) / 
+                                  (1024 * 1024 * 1024);
 
-  // Launch kernel with timing
-  const int warpSize = 32;
-  const int cg_group_size =
-      16; // Use 16 threads per warp for cooperative groups
-  const int warps_per_block = 6;
-  const int block_x = warpSize * warps_per_block;
-  const int num_blocks =
-      desired_buckets / (warps_per_block * (warpSize / cg_group_size)) +
-      (desired_buckets % (warps_per_block * (warpSize / cg_group_size)) == 0
-           ? 0
-           : 1);
+    // Cleanup
+    CUDA_CHECK(cudaEventDestroy(kernel_start));
+    CUDA_CHECK(cudaEventDestroy(kernel_end));
+    cleanup_host(h_data);
+    cleanup_device(d_data);
 
-  std::cout << "Launching kernel with " << num_blocks << " blocks and "
-            << block_x << " threads per block." << std::endl;
-  const dim3 block_size(block_x, 1, 1);
-  const dim3 grid_size(num_blocks, 1, 1);
+    return result;
+}
 
-  // Warm up run (optional - helps with consistent timing)
-  seed_lines<<<grid_size, block_size>>>(device_data_ptr, desired_buckets);
-  CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaGetLastError());
+void print_results_header() {
+    std::cout << std::setw(12) << "Buckets" 
+              << std::setw(15) << "Measurements"
+              << std::setw(12) << "Avg Time(ms)"
+              << std::setw(12) << "Std Dev(ms)"
+              << std::setw(12) << "H2D Time(ms)"
+              << std::setw(12) << "D2H Time(ms)"
+              << std::setw(15) << "Transfer(ms)"
+              << std::setw(15) << "Meas/sec"
+              << std::setw(12) << "Buck/sec"
+              << std::setw(12) << "BW(GB/s)"
+              << std::endl;
+    std::cout << std::string(140, '-') << std::endl;
+}
 
-  // Set up shared memory 
-  // size_t shared_mem_size = block_x * sizeof(real_t
-  fit_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
-  CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaGetLastError());
-  // return true;
-  // Timed runs
-  const int num_runs = 10; // Run multiple times for better statistics
-  std::vector<float> kernel_times;
+void print_result(const BenchmarkResult &result) {
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << std::setw(12) << result.num_buckets
+              << std::setw(15) << result.total_measurements
+              << std::setw(12) << result.avg_kernel_time_ms
+              << std::setw(12) << result.std_dev_ms
+              << std::setw(12) << result.h2d_time_ms
+              << std::setw(12) << result.d2h_time_ms
+              << std::setw(15) << result.total_data_transfer_ms
+              << std::setw(15) << std::scientific << result.measurements_per_second
+              << std::setw(12) << result.buckets_per_second
+              << std::setw(12) << std::fixed << result.memory_bandwidth_gb_s
+              << std::endl;
+}
 
-  auto start_kernel_total = std::chrono::high_resolution_clock::now();
+void save_results_to_csv(const std::vector<BenchmarkResult> &results, const std::string &filename) {
+    std::ofstream file(filename);
+    
+    // Write header
+    file << "num_buckets,total_measurements,avg_kernel_time_ms,std_dev_ms,h2d_time_ms,d2h_time_ms,"
+         << "total_data_transfer_ms,measurements_per_second,buckets_per_second,memory_bandwidth_gb_s,num_runs\n";
+    
+    
 
-  for (int run = 0; run < num_runs; run++) {
-    CUDA_CHECK(cudaEventRecord(kernel_start, 0));
-    seed_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
-    fit_lines<<<num_blocks, block_size>>>(device_data_ptr, desired_buckets);
-    CUDA_CHECK(cudaEventRecord(kernel_end, 0));
-    CUDA_CHECK(cudaEventSynchronize(kernel_end));
+    // Write data
+    for (const auto &result : results) {
+        file << result.num_buckets << ","
+             << result.total_measurements << ","
+             << result.avg_kernel_time_ms << ","
+             << result.std_dev_ms << ","
+             << result.h2d_time_ms << ","
+             << result.d2h_time_ms << ","
+             << result.total_data_transfer_ms << ","
+             << result.measurements_per_second << ","
+             << result.buckets_per_second << ","
+             << result.memory_bandwidth_gb_s << ","
+             << result.num_runs << "\n";
+    }
+    
+    file.close();
+    std::cout << "Results saved to " << filename << std::endl;
+}
 
-    float kernel_time_ms;
-    CUDA_CHECK(cudaEventElapsedTime(&kernel_time_ms, kernel_start, kernel_end));
-    kernel_times.push_back(kernel_time_ms);
-  }
+bool run_performance_benchmark() {
+    std::cout << "Running GPU performance benchmark across exponential bucket counts..." << std::endl;
 
-  auto end_kernel_total = std::chrono::high_resolution_clock::now();
+    // File paths - update these to your actual file paths
+    std::string mdt_filename = "mdt_hits.csv";
+    std::string rpc_filename = "rpc_hits.csv";
 
-  CUDA_CHECK(cudaGetLastError());
+    // Load ALL available data first (events 0-100)
+    int start_event = 0;
+    int end_event = 100;
 
-  // Copy results back with timing
-  auto start_d2h = std::chrono::high_resolution_clock::now();
-  copy_results_to_host(h_data, d_data, desired_buckets);
-  CUDA_CHECK(cudaDeviceSynchronize()); // Ensure copy is complete
-  auto end_d2h = std::chrono::high_resolution_clock::now();
+    auto start_load = std::chrono::high_resolution_clock::now();
+    auto [bucket_ids, mdt_bucket, rpc_bucket, bucket_ground_truths] = 
+        load_and_organize_data(mdt_filename, rpc_filename, start_event, end_event);
+    auto end_load = std::chrono::high_resolution_clock::now();
 
-  auto end_total = std::chrono::high_resolution_clock::now();
+    int original_buckets = bucket_ids.size();
+    if (original_buckets == 0) {
+        std::cerr << "Error: No buckets found in CSV data" << std::endl;
+        return false;
+    }
 
-  // Calculate timing statistics
-  auto load_time =
-      std::chrono::duration<double, std::milli>(end_load - start_load).count();
-  auto setup_time =
-      std::chrono::duration<double, std::milli>(end_setup - start_setup)
-          .count();
-  auto h2d_time =
-      std::chrono::duration<double, std::milli>(end_h2d - start_h2d).count();
-  auto d2h_time =
-      std::chrono::duration<double, std::milli>(end_d2h - start_d2h).count();
-  auto total_time =
-      std::chrono::duration<double, std::milli>(end_total - start_total)
-          .count();
-  auto kernel_total_time = std::chrono::duration<double, std::milli>(
-                               end_kernel_total - start_kernel_total)
-                               .count();
+    auto load_time = std::chrono::duration<double, std::milli>(end_load - start_load).count();
+    std::cout << "Loaded " << original_buckets << " original buckets in " << load_time << " ms" << std::endl;
 
-  // Kernel timing statistics
-  float min_kernel_time =
-      *std::min_element(kernel_times.begin(), kernel_times.end());
-  float max_kernel_time =
-      *std::max_element(kernel_times.begin(), kernel_times.end());
-  float avg_kernel_time =
-      std::accumulate(kernel_times.begin(), kernel_times.end(), 0.0f) /
-      kernel_times.size();
+    // Define bucket counts on exponential scale: 10, 100, 1000, 10000, 100000, 1000000
+    std::vector<int> bucket_counts;
+    for (int exp = 1; exp <= 6; exp++) {
+        int base = std::pow(10, exp);
+        bucket_counts.push_back(base);            // 10^exp
+    }
+    
+    // Remove duplicates and sort
+    std::sort(bucket_counts.begin(), bucket_counts.end());
+    bucket_counts.erase(std::unique(bucket_counts.begin(), bucket_counts.end()), bucket_counts.end());
+    
+    // Start from 10 buckets
+    auto it = std::lower_bound(bucket_counts.begin(), bucket_counts.end(), 10);
+    bucket_counts.erase(bucket_counts.begin(), it);
 
-  // Calculate standard deviation
-  float variance = 0.0f;
-  for (float time : kernel_times) {
-    variance += (time - avg_kernel_time) * (time - avg_kernel_time);
-  }
-  float std_dev = std::sqrt(variance / kernel_times.size());
+    std::cout << "Will test the following bucket counts: ";
+    for (int count : bucket_counts) {
+        std::cout << count << " ";
+    }
+    std::cout << std::endl << std::endl;
 
-  // Performance metrics
-  double measurements_per_second =
-      (total_measurements * num_runs) / (kernel_total_time / 1000.0);
-  double buckets_per_second =
-      (desired_buckets * num_runs) / (kernel_total_time / 1000.0);
+    // Run benchmarks
+    std::vector<BenchmarkResult> results;
+    print_results_header();
 
-  // Memory bandwidth estimation (rough)
-  size_t estimated_bytes_transferred =
-      total_measurements *
-          (sizeof(float) * 6 + sizeof(int)) + // Input data per measurement
-      desired_buckets * sizeof(float) * 4;    // Output data per bucket
-  double memory_bandwidth_gb_s = (estimated_bytes_transferred * num_runs) /
-                                 (kernel_total_time / 1000.0) /
-                                 (1024 * 1024 * 1024);
+    for (int bucket_count : bucket_counts) {
+        try {
+            BenchmarkResult result = run_benchmark_for_bucket_count(
+                bucket_count, bucket_ids, mdt_bucket, rpc_bucket, bucket_ground_truths, 10);
+            results.push_back(result);
+            print_result(result);
+            
+            // Flush output to see progress in real-time
+            std::cout.flush();
+            
+        } catch (const std::exception& e) {
+            std::cerr << "Error running benchmark for " << bucket_count << " buckets: " << e.what() << std::endl;
+            continue;
+        }
+    }
 
-  // Print detailed results
-  std::cout << "\n=== BENCHMARK RESULTS (Round-Robin Duplication) ==="
-            << std::endl;
-  std::cout << std::fixed << std::setprecision(3);
+    // Save results to CSV for plotting
+    save_results_to_csv(results, "gpu_benchmark_results.csv");
 
-  std::cout << "\n--- Data Summary ---" << std::endl;
-  std::cout << "Original buckets loaded:     " << original_buckets << std::endl;
-  std::cout << "Total buckets created:       " << desired_buckets << std::endl;
-  std::cout << "Duplication factor:          "
-            << (float)desired_buckets / original_buckets << "x" << std::endl;
-  std::cout << "Total measurements:          " << total_measurements
-            << std::endl;
+    // Print summary
+    std::cout << "\n=== BENCHMARK SUMMARY ===" << std::endl;
+    std::cout << "Total benchmark configurations: " << results.size() << std::endl;
+    if (!results.empty()) {
+        std::cout << "Bucket range: " << results.front().num_buckets 
+                  << " to " << results.back().num_buckets << std::endl;
+        std::cout << "Best performance: " << std::max_element(results.begin(), results.end(),
+                     [](const BenchmarkResult &a, const BenchmarkResult &b) {
+                         return a.buckets_per_second < b.buckets_per_second;
+                     })->buckets_per_second << " buckets/sec" << std::endl;
+    }
 
-  std::cout << "\n--- Timing Breakdown ---" << std::endl;
-  std::cout << "Data loading time:           " << load_time << " ms"
-            << std::endl;
-  std::cout << "Round-robin setup time:      " << setup_time << " ms"
-            << std::endl;
-  std::cout << "Host to Device copy:         " << h2d_time << " ms"
-            << std::endl;
-  std::cout << "Device to Host copy:         " << d2h_time << " ms"
-            << std::endl;
-  std::cout << "Total time:                  " << total_time << " ms"
-            << std::endl;
-
-  std::cout << "\n--- Kernel Performance (average of " << num_runs
-            << " runs) ---" << std::endl;
-  std::cout << "Average kernel time:         " << avg_kernel_time << " ms"
-            << std::endl;
-  std::cout << "Min kernel time:             " << min_kernel_time << " ms"
-            << std::endl;
-  std::cout << "Max kernel time:             " << max_kernel_time << " ms"
-            << std::endl;
-  std::cout << "Standard deviation:          " << std_dev << " ms" << std::endl;
-  std::cout << "Coefficient of variation:    "
-            << (std_dev / avg_kernel_time * 100) << "%" << std::endl;
-
-  std::cout << "\n--- Performance Metrics ---" << std::endl;
-  std::cout << "Measurements per second:     " << std::scientific
-            << measurements_per_second << std::endl;
-  std::cout << "Buckets per second:          " << buckets_per_second
-            << std::endl;
-  std::cout << "Est. memory bandwidth:       " << std::fixed
-            << memory_bandwidth_gb_s << " GB/s" << std::endl;
-
-  // Cleanup
-  CUDA_CHECK(cudaEventDestroy(kernel_start));
-  CUDA_CHECK(cudaEventDestroy(kernel_end));
-  cleanup_host(h_data);
-  cleanup_device(d_data);
-
-  return true; // Return true if no errors occurred
+    return true;
 }
 
 int main() {
-  std::cout << "Starting GPU kernel benchmark with round-robin CSV data..."
-            << std::endl;
+    std::cout << "Starting GPU kernel performance benchmark..." << std::endl;
 
-  // Initialize CUDA
-  CUDA_CHECK(cudaSetDevice(0));
+    // Initialize CUDA
+    CUDA_CHECK(cudaSetDevice(0));
+    
+    // Print GPU info
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    std::cout << "GPU: " << prop.name << std::endl;
+    std::cout << "Compute Capability: " << prop.major << "." << prop.minor << std::endl;
+    std::cout << "Global Memory: " << prop.totalGlobalMem / (1024*1024*1024) << " GB" << std::endl;
+    std::cout << "Multiprocessors: " << prop.multiProcessorCount << std::endl << std::endl;
 
-  bool all_passed = true;
+    bool success = run_performance_benchmark();
 
-  // Run round-robin benchmark
-  all_passed &= benchmark_seed_line_with_round_robin_data();
-
-  if (all_passed) {
-    std::cout << "Benchmark completed successfully!" << std::endl;
-    return 0;
-  } else {
-    std::cout << "Benchmark failed!" << std::endl;
-    return 1;
-  }
+    if (success) {
+        std::cout << "\nBenchmark completed successfully!" << std::endl;
+        std::cout << "Results saved to 'gpu_benchmark_results.csv'" << std::endl;
+        std::cout << "You can now use this data to create performance plots." << std::endl;
+        return 0;
+    } else {
+        std::cout << "\nBenchmark failed!" << std::endl;
+        return 1;
+    }
 }
